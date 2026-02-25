@@ -10,7 +10,7 @@ export async function GET(
     const db = getDb();
 
     const candidate = db
-      .query(
+      .prepare(
         `SELECT
           c.id, c.building_id, c.scan_job_id,
           c.ndvi_mean, c.ndvi_max, c.ndvi_median, c.vegetation_coverage,
@@ -68,7 +68,7 @@ export async function PATCH(
     db.prepare(`UPDATE candidates SET ${fields.join(", ")} WHERE id = ?`).run(...values);
 
     const updated = db
-      .query(
+      .prepare(
         `SELECT
           c.id, c.building_id, c.scan_job_id,
           c.ndvi_mean, c.ndvi_max, c.ndvi_median, c.vegetation_coverage,

@@ -7,7 +7,7 @@ import type { ScanArea } from '@/types';
 export default function ScanPage() {
   const [areas, setAreas] = useState<ScanArea[]>([]);
   const [selectedAreaId, setSelectedAreaId] = useState<number | ''>('');
-  const [threshold, setThreshold] = useState(0.3);
+  const [threshold, setThreshold] = useState(0.04);
   const [tileSize, setTileSize] = useState(256);
   const [scanning, setScanning] = useState(false);
 
@@ -157,20 +157,20 @@ export default function ScanPage() {
         <div className="grid grid-cols-2 gap-5">
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
-              NDVI Threshold: {threshold.toFixed(2)}
+              Vegetation Threshold (ExG): {threshold.toFixed(3)}
             </label>
             <input
               type="range"
-              min="0.1"
-              max="0.6"
-              step="0.05"
+              min="0.01"
+              max="0.15"
+              step="0.005"
               value={threshold}
               onChange={(e) => setThreshold(parseFloat(e.target.value))}
               className="w-full accent-green-600"
             />
             <div className="flex justify-between text-xs text-gray-400">
-              <span>0.10</span>
-              <span>0.60</span>
+              <span>0.01</span>
+              <span>0.15</span>
             </div>
           </div>
 

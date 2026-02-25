@@ -1,27 +1,35 @@
 import type { BBox, BuildingFeature } from "@/types";
 import { geonorgeLimiter } from "@/lib/rate-limiter";
-import { polygonBbox } from "@/lib/geo-utils";
+import { polygonBbox, toUtm, toWgs84 } from "@/lib/geo-utils";
 
 const WFS_ENDPOINT =
   "https://wfs.geonorge.no/skwms1/wfs.inspire-bu-core2d";
 const FEATURE_TYPE = "bu-core2d:Building";
 const PAGE_SIZE = 1000;
 
-/** Fetch all buildings within a UTM bounding box from the INSPIRE WFS service. */
+/**
+ * Fetch all buildings within a UTM bounding box from the INSPIRE WFS service.
+ * The WFS serves data in EPSG:4258 (ETRS89, ~WGS84), so we convert our UTM
+ * bbox to lat/lng for the query, then convert response polygons back to UTM.
+ */
 export async function fetchBuildings(bbox: BBox): Promise<BuildingFeature[]> {
+  // Convert UTM bbox corners to WGS84 for the WFS query
+  const [minLng, minLat] = toWgs84(bbox.minX, bbox.minY);
+  const [maxLng, maxLat] = toWgs84(bbox.maxX, bbox.maxY);
+
   const allFeatures: BuildingFeature[] = [];
   let startIndex = 0;
 
   while (true) {
     await geonorgeLimiter.acquire();
 
+    // WFS 2.0 with EPSG:4258 expects lat,lng,lat,lng order in BBOX
     const params = new URLSearchParams({
       SERVICE: "WFS",
       VERSION: "2.0.0",
       REQUEST: "GetFeature",
       TYPENAMES: FEATURE_TYPE,
-      SRSNAME: "EPSG:25833",
-      BBOX: `${bbox.minX},${bbox.minY},${bbox.maxX},${bbox.maxY},EPSG:25833`,
+      BBOX: `${minLat},${minLng},${maxLat},${maxLng}`,
       COUNT: String(PAGE_SIZE),
       startIndex: String(startIndex),
     });
@@ -53,7 +61,7 @@ export async function fetchBuildings(bbox: BBox): Promise<BuildingFeature[]> {
 export function parseGmlBuildings(gml: string): BuildingFeature[] {
   const features: BuildingFeature[] = [];
 
-  // Match individual building members — handles both <wfs:member> and <member> wrappers
+  // Match individual building members
   const memberPattern =
     /<(?:wfs:)?member\b[^>]*>([\s\S]*?)<\/(?:wfs:)?member>/g;
   let memberMatch: RegExpExecArray | null;
@@ -61,10 +69,7 @@ export function parseGmlBuildings(gml: string): BuildingFeature[] {
   while ((memberMatch = memberPattern.exec(gml)) !== null) {
     const memberXml = memberMatch[1];
 
-    // Check this member contains a Building element
-    if (
-      !/<(?:bu-core2d:)?Building\b/i.test(memberXml)
-    ) {
+    if (!/<(?:bu-core2d:)?Building\b/i.test(memberXml)) {
       continue;
     }
 
@@ -78,29 +83,30 @@ export function parseGmlBuildings(gml: string): BuildingFeature[] {
 }
 
 function parseSingleBuilding(xml: string): BuildingFeature | null {
-  // Extract polygon coordinates from gml:posList
+  // Extract polygon coordinates — skip buildings that only have Point geometry
   const polygon = extractPolygon(xml);
   if (!polygon || polygon.length < 3) {
     return null;
   }
 
-  // Extract inspireId / localId
   const inspireId = extractInspireId(xml);
   if (!inspireId) {
     return null;
   }
 
   // Extract optional fields
-  const currentUse = extractTagContent(xml, "currentUse") ??
-    extractTagContent(xml, "bu-base:currentUse") ??
+  const currentUse =
     extractHrefAttribute(xml, "currentUse") ??
+    extractTagContent(xml, "currentUse") ??
     undefined;
 
-  const floorsStr = extractTagContent(xml, "numberOfFloorsAboveGround") ??
+  const floorsStr =
+    extractTagContent(xml, "numberOfFloorsAboveGround") ??
     extractTagContent(xml, "bu-base:numberOfFloorsAboveGround");
   const floors = floorsStr ? parseInt(floorsStr, 10) : undefined;
 
-  const externalRef = extractTagContent(xml, "reference") ??
+  const externalRef =
+    extractTagContent(xml, "reference") ??
     extractTagContent(xml, "bu-base:reference") ??
     undefined;
 
@@ -118,14 +124,15 @@ function parseSingleBuilding(xml: string): BuildingFeature | null {
 }
 
 function extractPolygon(xml: string): number[][] | null {
-  // Look for gml:posList in the exterior ring
+  // Only extract Polygon geometry, skip Point-only buildings
   const exteriorPattern =
     /<gml:exterior>[\s\S]*?<gml:posList\b([^>]*)>([\s\S]*?)<\/gml:posList>/;
   const match = exteriorPattern.exec(xml);
 
   if (!match) {
-    // Fallback: try any posList
-    const fallback = /<gml:posList\b([^>]*)>([\s\S]*?)<\/gml:posList>/.exec(xml);
+    // Fallback: try any posList (but not gml:pos which is a point)
+    const fallback =
+      /<gml:posList\b([^>]*)>([\s\S]*?)<\/gml:posList>/.exec(xml);
     if (!fallback) return null;
     return parsePosList(fallback[1], fallback[2]);
   }
@@ -133,31 +140,39 @@ function extractPolygon(xml: string): number[][] | null {
   return parsePosList(match[1], match[2]);
 }
 
-function parsePosList(attributes: string, content: string): number[][] | null {
-  // Determine stride from srsDimension attribute
+/**
+ * Parse a GML posList string into UTM coordinate pairs.
+ * The WFS returns coordinates in EPSG:4258 as (lat, lng) pairs.
+ * We convert each vertex to UTM (EPSG:25833) for our pipeline.
+ */
+function parsePosList(
+  attributes: string,
+  content: string
+): number[][] | null {
   const dimMatch = /srsDimension\s*=\s*"(\d+)"/.exec(attributes);
   const stride = dimMatch ? parseInt(dimMatch[1], 10) : 2;
 
   const values = content.trim().split(/\s+/).map(Number);
-  if (values.length < stride * 3) return null; // need at least 3 vertices
+  if (values.length < stride * 3) return null;
 
   const coords: number[][] = [];
   for (let i = 0; i + stride - 1 < values.length; i += stride) {
-    // Only take x, y (skip z if present)
-    coords.push([values[i], values[i + 1]]);
+    // GML in EPSG:4258: values are (lat, lng) — convert to UTM [easting, northing]
+    const lat = values[i];
+    const lng = values[i + 1];
+    const [utmX, utmY] = toUtm(lng, lat);
+    coords.push([utmX, utmY]);
   }
 
   return coords;
 }
 
 function extractInspireId(xml: string): string | null {
-  // Try localId within InspireId / Identifier
   const localIdPattern =
     /<(?:base:)?localId>([\s\S]*?)<\/(?:base:)?localId>/;
   const match = localIdPattern.exec(xml);
   if (match) return match[1].trim();
 
-  // Fallback: gml:id attribute on the Building element
   const gmlIdPattern = /<(?:bu-core2d:)?Building[^>]+gml:id="([^"]+)"/;
   const idMatch = gmlIdPattern.exec(xml);
   if (idMatch) return idMatch[1].trim();
@@ -165,11 +180,7 @@ function extractInspireId(xml: string): string | null {
   return null;
 }
 
-function extractTagContent(
-  xml: string,
-  tagName: string
-): string | null {
-  // Match tag with optional namespace prefix, get text content
+function extractTagContent(xml: string, tagName: string): string | null {
   const pattern = new RegExp(
     `<(?:[\\w-]+:)?${escapeRegex(tagName)}[^>]*>([^<]+)<\\/`
   );
@@ -177,16 +188,12 @@ function extractTagContent(
   return match ? match[1].trim() : null;
 }
 
-function extractHrefAttribute(
-  xml: string,
-  tagName: string
-): string | null {
+function extractHrefAttribute(xml: string, tagName: string): string | null {
   const pattern = new RegExp(
     `<(?:[\\w-]+:)?${escapeRegex(tagName)}[^>]+xlink:href="([^"]+)"`
   );
   const match = pattern.exec(xml);
   if (!match) return null;
-  // Extract the fragment or last path segment as the value
   const href = match[1];
   const fragment = href.split(/[#/]/).pop();
   return fragment || href;

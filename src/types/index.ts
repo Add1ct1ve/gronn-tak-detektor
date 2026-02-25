@@ -19,7 +19,7 @@ export interface BuildingFeature {
   bbox: BBox;
 }
 
-export interface NdviResult {
+export interface VegetationResult {
   values: Float32Array;
   mean: number;
   max: number;

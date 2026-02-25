@@ -1,19 +1,19 @@
-import type { NdviResult } from "@/types";
+import type { VegetationResult } from "@/types";
 
 /**
- * Calculate per-pixel NDVI from red and NIR channels, masked to a building polygon.
+ * Calculate per-pixel Excess Green Index (ExG) from RGB data, masked to a building polygon.
  *
- * NDVI = (NIR - Red) / (NIR + Red), range [-1, 1].
+ * ExG = 2*g - r - b where r = R/(R+G+B), g = G/(R+G+B), b = B/(R+G+B).
+ * Range [-1, 1]. Positive values indicate green vegetation.
  * Pixels outside the mask are set to NaN.
  */
-export function calculateNdvi(
-  redChannel: Uint8Array,
-  nirChannel: Uint8Array,
+export function calculateVegetationIndex(
+  rgbData: Uint8Array,
   mask: Uint8Array,
   width: number,
   height: number,
   threshold: number
-): NdviResult {
+): VegetationResult {
   const totalPixels = width * height;
   const values = new Float32Array(totalPixels);
   const maskedValues: number[] = [];
@@ -24,13 +24,23 @@ export function calculateNdvi(
       continue;
     }
 
-    const nir = nirChannel[i];
-    const red = redChannel[i];
-    const sum = nir + red;
+    const R = rgbData[i * 3];
+    const G = rgbData[i * 3 + 1];
+    const B = rgbData[i * 3 + 2];
+    const sum = R + G + B;
 
-    const ndvi = sum === 0 ? 0 : (nir - red) / sum;
-    values[i] = ndvi;
-    maskedValues.push(ndvi);
+    let exg: number;
+    if (sum === 0) {
+      exg = 0;
+    } else {
+      const r = R / sum;
+      const g = G / sum;
+      const b = B / sum;
+      exg = 2 * g - r - b;
+    }
+
+    values[i] = exg;
+    maskedValues.push(exg);
   }
 
   const pixelCount = maskedValues.length;
@@ -47,18 +57,18 @@ export function calculateNdvi(
     };
   }
 
-  let sum = 0;
+  let total = 0;
   let max = -Infinity;
   let vegetationPixelCount = 0;
 
   for (let i = 0; i < pixelCount; i++) {
     const v = maskedValues[i];
-    sum += v;
+    total += v;
     if (v > max) max = v;
     if (v > threshold) vegetationPixelCount++;
   }
 
-  const mean = sum / pixelCount;
+  const mean = total / pixelCount;
 
   maskedValues.sort((a, b) => a - b);
   const mid = Math.floor(pixelCount / 2);

@@ -1,14 +1,13 @@
 import { mkdir, writeFile } from "fs/promises";
 import path from "path";
 import { getDb } from "@/lib/db";
-import { fetchRgbAndNir } from "@/lib/wms";
+import { fetchRgbTile } from "@/lib/wms";
 import { fetchBuildings } from "@/lib/wfs";
-import { calculateNdvi } from "@/lib/ndvi";
+import { calculateVegetationIndex } from "@/lib/ndvi";
 import {
-  extractRedChannel,
-  extractNirChannel,
+  extractRgbChannels,
   createPolygonMask,
-  generateNdviHeatmap,
+  generateVegetationHeatmap,
   createOverlayImage,
 } from "@/lib/image-processing";
 import {
@@ -44,14 +43,14 @@ function getState(): ScannerState {
 
 function emitEvent(event: ScanProgressEvent): void {
   const state = getState();
-  for (const listener of state.listeners) {
+  state.listeners.forEach((listener) => {
     listener(event);
-  }
+  });
 }
 
 export function startScan(
   areaId: number,
-  threshold: number = 0.3,
+  threshold: number = 0.04,
   tileSize: number = 256
 ): { jobId: number } {
   const state = getState();
@@ -176,12 +175,11 @@ async function scanLoop(
         const buildingBbox = polygonBbox(building.polygon);
         const paddedBbox = padBbox(buildingBbox, 2);
 
-        // Fetch RGB + NIR tiles
-        const { rgb, nir } = await fetchRgbAndNir(paddedBbox, tileSize);
+        // Fetch RGB tile
+        const rgb = await fetchRgbTile(paddedBbox, tileSize, tileSize);
 
-        // Extract channels
-        const red = await extractRedChannel(rgb);
-        const nirChannel = await extractNirChannel(nir);
+        // Extract RGB channels
+        const rgbChannels = await extractRgbChannels(rgb);
 
         // Create polygon mask
         const mask = createPolygonMask(
@@ -191,10 +189,9 @@ async function scanLoop(
           tileSize
         );
 
-        // Calculate NDVI
-        const ndviResult = calculateNdvi(
-          red.data,
-          nirChannel.data,
+        // Calculate Excess Green Index (ExG)
+        const vegResult = calculateVegetationIndex(
+          rgbChannels.data,
           mask,
           tileSize,
           tileSize,
@@ -202,10 +199,10 @@ async function scanLoop(
         );
 
         // Check if this is a green roof candidate
-        if (ndviResult.mean > threshold) {
+        if (vegResult.mean > threshold) {
           // Generate visualization images
-          const heatmapPng = await generateNdviHeatmap(
-            ndviResult.values,
+          const heatmapPng = await generateVegetationHeatmap(
+            vegResult.values,
             mask,
             tileSize,
             tileSize
@@ -222,20 +219,17 @@ async function scanLoop(
           await mkdir(imageDir, { recursive: true });
 
           const rgbPath = path.join(imageDir, "rgb.png");
-          const nirPath = path.join(imageDir, "nir.png");
           const ndviPath = path.join(imageDir, "ndvi.png");
           const overlayPath = path.join(imageDir, "overlay.png");
 
           await Promise.all([
             writeFile(rgbPath, rgb),
-            writeFile(nirPath, nir),
             writeFile(ndviPath, heatmapPng),
             writeFile(overlayPath, overlayPng),
           ]);
 
           // Store relative paths in DB
           const relRgbPath = `data/${jobId}/${buildingDbId}/rgb.png`;
-          const relNirPath = `data/${jobId}/${buildingDbId}/nir.png`;
           const relNdviPath = `data/${jobId}/${buildingDbId}/ndvi.png`;
           const relOverlayPath = `data/${jobId}/${buildingDbId}/overlay.png`;
 
@@ -245,12 +239,12 @@ async function scanLoop(
           ).run(
             buildingDbId,
             jobId,
-            ndviResult.mean,
-            ndviResult.max,
-            ndviResult.median,
-            ndviResult.vegetationCoverage,
+            vegResult.mean,
+            vegResult.max,
+            vegResult.median,
+            vegResult.vegetationCoverage,
             relRgbPath,
-            relNirPath,
+            null,
             relNdviPath,
             relOverlayPath
           );
